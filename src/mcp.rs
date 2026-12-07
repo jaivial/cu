@@ -629,8 +629,8 @@ const TOOLS: &[Tool] = &[
         name: "close_tab",
         title: "Close a tab",
         description: "Close a tab by id: a popup, or a page this session is done with. The browser's last tab is refused.",
-        properties: r#""id":{"type":"string","description":"Tab id from `tabs`."}"#,
-        required: &["id"],
+        properties: r#""id":{"type":"string","description":"Tab id from `tabs`."},"tab":{"type":"string","description":"Same as `id` (the name page tools use)."}"#,
+        required: &[],
         target: Target::None,
         read_only: false,
         destructive: true,
@@ -1084,7 +1084,11 @@ fn plan(name: &str, args: &Args) -> Result<Call, String> {
         }
         "downloads" => Ok(Call::plain("GET", "/v1/downloads", None)),
         "close_tab" => {
-            let id = args.required("id")?;
+            // Every page tool names a tab `tab`; accept it here too.
+            let id = match args.required("id") {
+                Ok(id) => id,
+                Err(_) => args.required("tab").map_err(|_| "`id` (or `tab`) is required".to_string())?,
+            };
             if !id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

@@ -4477,6 +4477,7 @@ impl Tab {
 }
 
 /// A browser context: an isolated cookie jar and cache inside the one browser.
+#[derive(Clone)]
 struct Context {
     browser_context: String,
     target: String,
@@ -4651,11 +4652,42 @@ pub fn context_tab_with(
     }
     let mut all = contexts().lock().unwrap_or_else(|e| e.into_inner());
     let key = (cdp_port, name.to_string());
-    if let Some(context) = all.get(&key) {
-        return Ok(Tab {
+    if let Some(context) = all.get(&key).cloned() {
+        if target_alive(cdp_port, &context.target) {
+            return Ok(Tab {
+                cdp_port,
+                target: Some(context.target),
+            });
+        }
+        // The context's tab is gone (collected by the stale-tab GC, closed, or crashed): every
+        // call used to answer "no DevTools target" for the rest of the daemon's life. Open a new
+        // tab in the SAME browser context (cookies kept); if the context itself is gone, start over.
+        let reopened = cdp_browser_command(
             cdp_port,
-            target: Some(context.target.clone()),
-        });
+            "Target.createTarget",
+            &format!(
+                "{{\"url\":\"about:blank\",\"browserContextId\":{}}}",
+                json_string(&context.browser_context)
+            ),
+        )
+        .ok()
+        .and_then(|reply| json_string_value(&reply, "targetId"));
+        match reopened {
+            Some(target) => {
+                eprintln!("cu: context {name} lost its tab; reopened {target}");
+                if let Some(entry) = all.get_mut(&key) {
+                    entry.target = target.clone();
+                }
+                return Ok(Tab {
+                    cdp_port,
+                    target: Some(target),
+                });
+            }
+            None => {
+                eprintln!("cu: context {name} is gone; creating it again");
+                all.remove(&key);
+            }
+        }
     }
     let params = match proxy {
         Some(proxy) => format!(
@@ -4702,6 +4734,17 @@ pub fn context_tab_with(
         cdp_port,
         target: Some(target),
     })
+}
+
+/// True when `target` is still listed by the browser's DevTools discovery. A failed listing
+/// counts as alive, so a slow `/json/list` never makes cu replace a tab that still exists.
+fn target_alive(cdp_port: u16, target: &str) -> bool {
+    match http_get(&format!("127.0.0.1:{cdp_port}"), "/json/list") {
+        Ok(discovery) => json_objects(&discovery)
+            .into_iter()
+            .any(|o| json_string_value(&o, "id").as_deref() == Some(target)),
+        Err(_) => true,
+    }
 }
 
 /// Point a named context's downloads at `<data>/downloads/<name>`.
