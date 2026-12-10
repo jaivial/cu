@@ -125,11 +125,32 @@ pub fn status_json() -> String {
     );
     if let Some(record) = record {
         // slimium execs the engine from its own copy; the name is in the path
-        // either way.
-        let engine = if [&record.requested, &record.executable, &record.resolved]
+        // either way. A slimium wrapper that picked a `chrome-headless-shell`
+        // engine says so, because that is the one that changes the RAM figure.
+        let is_slimium = [&record.requested, &record.executable, &record.resolved]
             .iter()
-            .any(|p| p.contains("slimium"))
-        {
+            .any(|p| p.contains("slimium"));
+        // A slimium wrapper execs its engine, so `record.product` may not be
+        // there yet on the first call: ask the browser once, cheaply, instead
+        // of guessing from a path that only names the wrapper.
+        let product_is_headless_shell = record
+            .product
+            .as_deref()
+            .map(|p| p.contains("HeadlessChrome"))
+            .unwrap_or_else(|| {
+                record
+                    .args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--remote-debugging-port="))
+                    .and_then(|port| {
+                        crate::server::http_get(&format!("127.0.0.1:{port}"), "/json/version").ok()
+                    })
+                    .and_then(|v| crate::server::json_string_value(&v, "Browser"))
+                    .is_some_and(|b| b.contains("HeadlessChrome"))
+            });
+        let engine = if is_slimium && (record.headless_shell || product_is_headless_shell) {
+            "slimium-headless-shell"
+        } else if is_slimium {
             "slimium"
         } else if record.headless_shell {
             "chrome-headless-shell"

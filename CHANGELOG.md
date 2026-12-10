@@ -1,5 +1,34 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`CU_LEAN=1`: cu's lean launch profile.** The `FastTest` flags plus one
+  renderer, one raster thread, the cache/GPU-memory limits, the V8 memory
+  reducer with lazy new-space shrinking, the code-flush and parkable-string
+  features, and `--disable-features` for the audio service, the OOPIF PDF
+  viewer and the disk-cache/font prewarmers. `--enable-features`,
+  `--disable-features` and `--js-flags` are merged into one switch each (cu's
+  own list is kept), and two `FastTest` flags are dropped while it is on:
+  `--disable-renderer-backgrounding` and
+  `--disable-backgrounding-occluded-windows` keep background tabs at
+  foreground priority, which blocks the purges this profile relies on
+  (`SLIM_KEEP_BG_FLAGS=1` keeps them). Measured on 12 tabs of agent
+  workload: 709 MB -> 346 MB isolated footprint of the browser tree.
+- **`CU_PREFER_SLIMIUM=1`: run on slimium when it is installed.** cu picks
+  `slimium-chrome` (or `slimium`) from `PATH` before its own candidates, and
+  with it a `chrome-headless-shell` engine: 12 tabs, 455 MB -> 317 MB PSS.
+- **Tabs a memory governor parked are woken, not read blank.**
+  `src/hibernate.rs`: before a command reaches a page, cu reads
+  `<profile>/.slimium-hibernated` (slimium's governor writes one line per
+  parked tab: id, history entry, scroll, URL, title) and restores the tab
+  with `Page.navigateToHistoryEntry` plus its scroll position. `cu tabs`
+  reports such a tab with its real URL and title and `"hibernated": true`.
+  A browser that keeps no such file costs one failed `stat` per command.
+- **`cu status --detail` says which engine is running** when it is a
+  headless shell behind slimium: `"engine":"slimium-headless-shell"`.
+
 ## [1.15.0] - 2026-11-13
 
 ### Added

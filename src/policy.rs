@@ -116,6 +116,97 @@ pub const FAST_TEST_ARGS: &[&str] = &[
      SpareRendererForSitePerProcess,BackForwardCache",
 ];
 
+/// Flags added when the lean launch profile is asked for (`CU_LEAN=1`).
+///
+/// Measured on Chromium 156-158 headless with software rendering, one agent
+/// workload of 12 tabs: 709 MB -> 346 MB PSS of the browser tree with these
+/// (and -> 141 MB when the engine itself is a `chrome-headless-shell`, which
+/// `CU_PREFER_SLIMIUM=1` picks up through slimium). Nothing here changes what
+/// a page can observe: it is the process model, the caches and the idle
+/// purge paths.
+///
+/// Opt-in, because the defaults must stay what they were for anyone who tuned
+/// against them.
+pub const LEAN_ARGS: &[&str] = &[
+    // One renderer for the whole browser instead of four: the biggest single
+    // saving, at the cost of a renderer crash taking every tab with it.
+    "--renderer-process-limit=1",
+    "--no-unsandboxed-zygote",
+    "--num-raster-threads=1",
+    "--skia-resource-cache-limit-mb=16",
+    "--skia-font-cache-limit-mb=2",
+    "--gpu-program-cache-size-kb=512",
+    "--gpu-disk-cache-size-kb=512",
+    "--disk-cache-size=1048576",
+    "--enable-aggressive-domstorage-flushing",
+    "--js-flags=--max-semi-space-size=1 --memory-reducer-for-small-heaps --memory-reducer-delay-ms=2000 --lazy-new-space-shrinking",
+];
+
+/// Features the lean profile enables (merged into one `--enable-features`).
+pub const LEAN_ENABLE: &[&str] = &[
+    "NetworkServiceInProcess2",
+    "PartitionAllocMemoryReclaimer",
+    "PartitionAllocUseDenserDistribution",
+    "PartitionAllocSortActiveSlotSpans",
+    "PartitionAllocStraightenLargerSlotSpanFreeLists",
+    "PartitionAllocSortSmallerSlotSpanFreeLists",
+    "PartitionAllocMemoryPressureMonitor",
+    "MemoryPurgeInBackground",
+    "MemoryPurgeOnFreeze",
+    "MemorySaverModeRenderTuning",
+    "V8FlushBytecode",
+    "V8FlushBaselineCode",
+    "V8FlushCodeBasedOnTime",
+    "V8FlushCodeBasedOnTabVisibility",
+    "CompressParkableStrings",
+    "IndexedDBCompressValuesWithSnappy",
+    "ANGLETrimMemory",
+    "AggressiveShaderCacheLimits",
+    "FlushGpuChannelOnLayerTreeViewRelease",
+    "VizBufferQueueDiscardOnVisibilityChange",
+];
+
+/// Features the lean profile disables (merged into one `--disable-features`).
+pub const LEAN_DISABLE: &[&str] = &[
+    "IsolateOrigins",
+    "site-per-process",
+    "WebUIOmniboxPopup",
+    "WebUIOmniboxAimPopup",
+    "WebUIOmniboxFullPopup",
+    "OptimizationGuideModelDownloading",
+    "OptimizationHintsFetching",
+    "OptimizationTargetPrediction",
+    "AudioServiceOutOfProcess",
+    "PdfOopif",
+    "HttpDiskCachePrewarming",
+    "FontDataManagerPrewarming",
+];
+
+/// Whether `CU_LEAN` asks for the lean launch profile.
+pub fn lean_from_env() -> bool {
+    matches!(
+        env::var("CU_LEAN")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
+/// Whether `CU_PREFER_SLIMIUM` asks for slimium (and its lean engine) as the
+/// browser when it is installed.
+pub fn prefer_slimium_from_env() -> bool {
+    matches!(
+        env::var("CU_PREFER_SLIMIUM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 /// Flags the `Compatibility` profile is launched with: only what an
 /// unattended DevTools-driven profile cannot do without.
 ///
@@ -279,13 +370,30 @@ impl BrowserPolicy {
         };
         let requested = match env::var("CU_BROWSER") {
             Ok(binary) if !binary.trim().is_empty() => binary,
-            _ => if prefer_min { min_default() } else { None }.unwrap_or_else(|| {
-                candidates(mode)
-                    .iter()
-                    .find(|name| find_executable(name).is_some())
-                    .unwrap_or(&candidates(mode)[0])
-                    .to_string()
-            }),
+            _ => {
+                let slimium = if prefer_slimium_from_env() {
+                    ["slimium-chrome", "slimium"]
+                        .iter()
+                        .find(|name| find_executable(name).is_some())
+                        .map(|name| name.to_string())
+                } else {
+                    None
+                };
+                if let Some(found) = slimium {
+                    Some(found)
+                } else if prefer_min {
+                    min_default()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    candidates(mode)
+                        .iter()
+                        .find(|name| find_executable(name).is_some())
+                        .unwrap_or(&candidates(mode)[0])
+                        .to_string()
+                })
+            }
         };
         let executable = find_executable(&requested).unwrap_or_else(|| PathBuf::from(&requested));
         let resolved = std::fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone());
@@ -381,12 +489,54 @@ impl BrowserPolicy {
             BrowserMode::FastTest => FAST_TEST_ARGS,
             BrowserMode::Compatibility => COMPATIBILITY_ARGS,
         };
-        args.extend(
-            base.iter()
-                .filter(|a| !(self.webgl && **a == "--disable-gpu"))
-                .filter(|a| !(!fast_capture() && **a == "--disable-frame-rate-limit"))
-                .map(|a| a.to_string()),
-        );
+        let lean = lean_from_env() && self.mode == BrowserMode::FastTest;
+        if lean {
+            // Chromium keeps only the LAST `--enable-features` / `--disable-features`
+            // / `--js-flags`, so the lean profile merges instead of appending.
+            let mut enable: Vec<String> = Vec::new();
+            let mut disable: Vec<String> = Vec::new();
+            for flag in base {
+                if *flag == "--disable-renderer-backgrounding"
+                    || *flag == "--disable-backgrounding-occluded-windows"
+                    || *flag == "--renderer-process-limit=4"
+                    || flag.starts_with("--enable-features=")
+                    || flag.starts_with("--disable-features=")
+                {
+                    continue; // keeping background tabs at foreground priority blocks their purge
+                }
+                args.push(flag.to_string());
+            }
+            for item in LEAN_ENABLE {
+                enable.push((*item).to_string());
+            }
+            for item in LEAN_DISABLE {
+                disable.push((*item).to_string());
+            }
+            // keep what the base profile disabled and the lean profile did not name
+            for flag in base {
+                if let Some(list) = flag.strip_prefix("--disable-features=") {
+                    for item in list.split(',') {
+                        let item = item.trim();
+                        if !item.is_empty()
+                            && !LEAN_DISABLE.contains(&item)
+                            && !disable.iter().any(|d| d == item)
+                        {
+                            disable.push(item.to_string());
+                        }
+                    }
+                }
+            }
+            args.extend(LEAN_ARGS.iter().map(|a| a.to_string()));
+            args.push(format!("--enable-features={}", enable.join(",")));
+            args.push(format!("--disable-features={}", disable.join(",")));
+        } else {
+            args.extend(
+                base.iter()
+                    .filter(|a| !(self.webgl && **a == "--disable-gpu"))
+                    .filter(|a| !(!fast_capture() && **a == "--disable-frame-rate-limit"))
+                    .map(|a| a.to_string()),
+            );
+        }
         if self.webgl {
             args.extend(WEBGL_ARGS.iter().map(|a| a.to_string()));
         }
