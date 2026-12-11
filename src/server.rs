@@ -538,6 +538,7 @@ fn clear_stale_locks(data: &Path) {
 pub fn launch_browser(data: &Path, cdp_port: u16, policy: &BrowserPolicy) -> Result<Child, String> {
     clear_stale_locks(data);
     let profile = profile_dir(data);
+    crate::hibernate::remember_profile(&profile);
     let mut args = policy.args(&profile, cdp_port);
     // The profile's identity (locale, time zone, window), from the host and
     // stable across restarts; flags go before the start URL.
@@ -2467,11 +2468,30 @@ pub fn tabs_json_for(cdp_port: u16, session: Option<Owner>) -> Result<String, St
                 Some(_) => format!(",\"yours\":{}", mine.contains(&id)),
                 None => String::new(),
             };
+            // A tab a memory governor parked reads `about:blank` at the
+            // browser; the page it will come back to is in the marker (see
+            // `crate::hibernate`), and that is what a caller is shown.
+            let mut url = json_string_value(&o, "url").unwrap_or_default();
+            let mut title = json_string_value(&o, "title").unwrap_or_default();
+            let mut parked = String::new();
+            if url == "about:blank"
+                && let Some((_, saved_url, saved_title)) = crate::hibernate::parked()
+                    .into_iter()
+                    .find(|(target, _, _)| *target == id)
+            {
+                if !saved_url.is_empty() {
+                    url = saved_url;
+                }
+                if !saved_title.is_empty() {
+                    title = saved_title;
+                }
+                parked = ",\"hibernated\":true".to_string();
+            }
             Some(format!(
-                "{{\"id\":{},\"url\":{},\"title\":{},\"default\":{},\"opener\":{}{yours}}}",
+                "{{\"id\":{},\"url\":{},\"title\":{},\"default\":{},\"opener\":{}{yours}{parked}}}",
                 json_string(&id),
-                json_string(&json_string_value(&o, "url").unwrap_or_default()),
-                json_string(&json_string_value(&o, "title").unwrap_or_default()),
+                json_string(&url),
+                json_string(&title),
                 default_id.as_deref() == Some(id.as_str()),
                 // A popup names the tab that opened it (target discovery).
                 crate::targets::opener_of(&id)
@@ -4438,6 +4458,9 @@ impl Tab {
 
     /// Run one command on this tab over a pooled connection.
     pub fn command(&self, method: &str, params: &str) -> Result<String, String> {
+        // A tab a memory governor parked as about:blank comes back first, or
+        // this command would read a blank page (see `crate::hibernate`).
+        crate::hibernate::wake(self);
         if crate::minbrowser::active()
             && matches!(method, "Page.captureScreenshot" | "Page.startScreencast")
         {
@@ -5744,7 +5767,7 @@ pub fn call_batch(tab: &Tab, commands: &[(&str, &str)]) -> Vec<Result<String, St
     unreachable!("the retry loop returns on its second attempt")
 }
 
-fn tab_command(tab: &Tab, method: &str, params: &str) -> Result<String, String> {
+pub(crate) fn tab_command(tab: &Tab, method: &str, params: &str) -> Result<String, String> {
     let pool = cdp_pool(tab);
     for attempt in 0..2 {
         let mut connection = {

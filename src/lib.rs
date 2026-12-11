@@ -8,6 +8,7 @@ pub mod emulation;
 pub mod execution;
 pub mod geo;
 pub mod grant;
+pub mod hibernate;
 pub mod human;
 pub mod inject;
 pub mod input;
