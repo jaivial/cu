@@ -73,7 +73,13 @@ fn forget(target: &str) {
     if kept.is_empty() {
         let _ = std::fs::remove_file(&path);
     } else {
-        let _ = std::fs::write(&path, format!("{}\n", kept.join("\n")));
+        // Atomic, like slimium's own writes: a reader never sees a short file.
+        let tmp = path.with_extension(format!("cu{}", std::process::id()));
+        if std::fs::write(&tmp, format!("{}\n", kept.join("\n"))).is_ok()
+            && std::fs::rename(&tmp, &path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -96,6 +102,13 @@ pub fn wake(tab: &Tab) {
         return;
     };
     if entry < 0 {
+        return;
+    }
+    // Idempotent: a tab that is no longer blank already came back (another
+    // command got here first, or the governor has not rewritten its list yet).
+    // Navigating again would reload the page and lose what was typed into it.
+    if evaluate(tab, "location.href").is_some_and(|href| href != "about:blank") {
+        forget(target);
         return;
     }
     let params = format!("{{\"entryId\":{entry}}}");
