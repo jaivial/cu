@@ -890,8 +890,16 @@ fn ensure_daemon() -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("could not spawn the daemon: {e}"))?;
+    // Reaped on a thread, like the hand-off notifier. A CLI exits and init
+    // adopts the daemon, but `cu mcp` lives as long as its client: a daemon
+    // that dies under it (stopped, crashed, started again by the next call)
+    // would stay a zombie child until the client went.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
     eprintln!(
         "cu: the daemon was not running; starting it ({})...",
         dir.display()
